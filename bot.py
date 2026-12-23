@@ -18,9 +18,8 @@ TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "").strip()
 SIGNATURE = os.environ.get("SIGNATURE", "📣 عضویت در کانال ما").strip()
 MANUAL_URL = os.environ.get("MANUAL_URL", "").strip()
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "5"))
-MAX_PER_PAGE = 1  # حداکثر ریلز جدید از هر پیج در هر نوبت اجرا
+MAX_PER_PAGE = 1  # حداکثر ریلز جدید از هر پیج در هر نوبت
 
-# ساعات سکوت شبانه به وقت ایران (0 و 0 یعنی 24 ساعته فعال)
 QUIET_START = 0
 QUIET_END = 0
 STRIP_MENTIONS = True
@@ -31,10 +30,11 @@ PAGES_FILE = os.path.join(BASE_DIR, "pages.txt")
 SENT_FILE = os.path.join(BASE_DIR, "sent.json")
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 
+# User-Agent موبایل هم‌خوان با کوکی‌های گرفته‌شده از گوشی
 UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "Mozilla/5.0 (Linux; Android 13; SM-S908B) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/126.0.0.0 Safari/537.36"
+    "Chrome/126.0.0.0 Mobile Safari/537.36"
 )
 
 
@@ -158,52 +158,98 @@ def extract_shortcode(url):
     return m.group(1) if m else ""
 
 
-# ==================== استخراج جدیدترین ریلزهای هر پیج ====================
-
-def fetch_newest_reels_via_api(username, limit=6):
-    """گرفتن لیست ریلزها مستقیم از API اینستاگرام با کوکی و مرتب‌سازی از جدید به قدیم."""
-    cookies = load_cookies_dict(COOKIES_FILE)
-    if not cookies.get("sessionid"):
-        return []
-
+def make_ig_session(cookies, username):
     sess = requests.Session()
-    sess.cookies.update(cookies)
-    headers = {
+    for k, v in cookies.items():
+        sess.cookies.set(k, v, domain=".instagram.com")
+    sess.headers.update({
         "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
         "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "129477",
         "X-CSRFToken": cookies.get("csrftoken", ""),
         "X-Requested-With": "XMLHttpRequest",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
         "Referer": f"https://www.instagram.com/{username}/reels/",
-    }
+    })
+    return sess
 
-    found = []  # list of (taken_at, shortcode)
+
+# ==================== استخراج جدیدترین ریلزها با ۳ روش پشتیبان ====================
+
+def fetch_reels_method_feed(sess, username, limit=8):
+    """روش ۱: اندپوینت مستقیم فید کاربر (بدون نیاز به user_id)."""
+    found = []
+    try:
+        r = sess.get(
+            f"https://www.instagram.com/api/v1/feed/user/{username}/username/?count=12",
+            timeout=20,
+        )
+        print(f"  [روش ۱ - feed] HTTP {r.status_code}")
+        if r.status_code != 200:
+            print(f"    ↳ پاسخ: {r.text[:140].replace(chr(10), ' ')}")
+            return []
+        data = r.json()
+        for item in data.get("items") or []:
+            if item.get("media_type") != 2:
+                continue
+            code = item.get("code")
+            if not code:
+                continue
+            ts = int(item.get("taken_at") or 0)
+            cap = (item.get("caption") or {}).get("text") or ""
+            v_versions = item.get("video_versions") or []
+            v_url = v_versions[0].get("url", "") if v_versions else ""
+            found.append({
+                "code": code,
+                "url": f"https://www.instagram.com/reel/{code}/",
+                "ts": ts,
+                "caption": cap,
+                "video_url": v_url,
+            })
+    except Exception as e:
+        print(f"  [روش ۱ - feed] خطا: {e}")
+    return found[:limit]
+
+
+def fetch_reels_method_clips(sess, username, limit=8):
+    """روش ۲: دریافت شناسه پیج از web_profile_info و سپس خواندن تب clips."""
+    found = []
     user_id = None
-
-    # ۱. دریافت شناسه عددی پیج + ریلزهای تایم‌لاین
     try:
         r = sess.get(
             f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}",
-            headers=headers,
             timeout=20,
         )
-        if r.status_code == 200:
-            user_obj = (r.json().get("data") or {}).get("user") or {}
-            user_id = user_obj.get("id")
-            edges = (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges") or []
-            for edge in edges:
-                node = edge.get("node") or {}
-                if node.get("is_video") and node.get("shortcode"):
-                    ts = int(node.get("taken_at_timestamp") or 0)
-                    found.append((ts, node["shortcode"]))
+        print(f"  [روش ۲ - profile] HTTP {r.status_code}")
+        if r.status_code != 200:
+            print(f"    ↳ پاسخ: {r.text[:140].replace(chr(10), ' ')}")
+            return []
+        user_obj = (r.json().get("data") or {}).get("user") or {}
+        user_id = user_obj.get("id")
+        edges = (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges") or []
+        for edge in edges:
+            node = edge.get("node") or {}
+            if node.get("is_video") and node.get("shortcode"):
+                cap_edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
+                cap = cap_edges[0]["node"]["text"] if cap_edges else ""
+                found.append({
+                    "code": node["shortcode"],
+                    "url": f"https://www.instagram.com/reel/{node['shortcode']}/",
+                    "ts": int(node.get("taken_at_timestamp") or 0),
+                    "caption": cap,
+                    "video_url": node.get("video_url") or "",
+                })
     except Exception as e:
-        print(f"  ⚠️ خطای پروفایل @{username}: {e}")
+        print(f"  [روش ۲ - profile] خطا: {e}")
 
-    # ۲. دریافت مستقیم تب Reels (شامل ریلزهایی که در گرید اصلی نیستند)
     if user_id:
         try:
             r2 = sess.post(
                 "https://www.instagram.com/api/v1/clips/user/",
-                headers=headers,
                 data={
                     "target_user_id": str(user_id),
                     "page_size": str(max(limit, 8)),
@@ -211,71 +257,125 @@ def fetch_newest_reels_via_api(username, limit=6):
                 },
                 timeout=20,
             )
+            print(f"  [روش ۲ - clips] HTTP {r2.status_code}")
             if r2.status_code == 200:
                 for item in r2.json().get("items") or []:
                     media = item.get("media") or {}
                     code = media.get("code")
-                    if code:
-                        ts = int(media.get("taken_at") or 0)
-                        found.append((ts, code))
+                    if not code:
+                        continue
+                    v_versions = media.get("video_versions") or []
+                    found.append({
+                        "code": code,
+                        "url": f"https://www.instagram.com/reel/{code}/",
+                        "ts": int(media.get("taken_at") or 0),
+                        "caption": (media.get("caption") or {}).get("text") or "",
+                        "video_url": v_versions[0].get("url", "") if v_versions else "",
+                    })
         except Exception as e:
-            print(f"  ⚠️ خطای تب ریلز @{username}: {e}")
-
-    # مرتب‌سازی از جدیدترین به قدیمی‌ترین (عبور از ریلزهای پین‌شده قدیمی)
-    found.sort(key=lambda x: x[0], reverse=True)
-    seen = set()
-    urls = []
-    for _, code in found:
-        if code not in seen:
-            seen.add(code)
-            urls.append(f"https://www.instagram.com/reel/{code}/")
-            if len(urls) >= limit:
-                break
-    return urls
+            print(f"  [روش ۲ - clips] خطا: {e}")
+    return found
 
 
-def fetch_newest_reels_via_ytdlp(username, limit=6):
-    """روش پشتیبان با yt-dlp در صورت عدم پاسخ API."""
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--flat-playlist",
-        "--playlist-end", str(limit),
-        "--dump-single-json",
-        "--no-warnings",
-    ]
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 20:
-        cmd += ["--cookies", COOKIES_FILE]
-    cmd.append(f"https://www.instagram.com/{username}/reels/")
-
-    urls = []
+def fetch_reels_method_instaloader(cookies, username, limit=8):
+    """روش ۳: استفاده از instaloader با تزریق کوکی‌ها."""
+    found = []
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
-        if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
-            for e in data.get("entries") or []:
-                u = e.get("webpage_url") or e.get("url")
-                if not u and e.get("id"):
-                    u = f"https://www.instagram.com/reel/{e['id']}/"
-                if u and u not in urls:
-                    urls.append(u)
-    except Exception:
-        pass
-    return urls[:limit]
+        import instaloader
+
+        L = instaloader.Instaloader(quiet=True, user_agent=UA)
+        for k, v in cookies.items():
+            L.context._session.cookies.set(k, v, domain=".instagram.com")
+        if cookies.get("csrftoken"):
+            L.context._session.headers.update({"X-CSRFToken": cookies["csrftoken"]})
+
+        profile = instaloader.Profile.from_username(L.context, username)
+        checked = 0
+        for post in profile.get_posts():
+            checked += 1
+            if post.is_video:
+                found.append({
+                    "code": post.shortcode,
+                    "url": f"https://www.instagram.com/reel/{post.shortcode}/",
+                    "ts": int(post.date_utc.timestamp()),
+                    "caption": post.caption or "",
+                    "video_url": post.video_url or "",
+                })
+            if len(found) >= limit or checked >= 14:
+                break
+        print(f"  [روش ۳ - instaloader] ویدیو پیداشده: {len(found)}")
+    except Exception as e:
+        print(f"  [روش ۳ - instaloader] خطا: {e}")
+    return found
 
 
-def fetch_newest_reels(username, limit=6):
-    urls = fetch_newest_reels_via_api(username, limit=limit)
-    if urls:
-        return urls
-    return fetch_newest_reels_via_ytdlp(username, limit=limit)
+def fetch_newest_reels(username, limit=8):
+    cookies = load_cookies_dict(COOKIES_FILE)
+    if not cookies.get("sessionid"):
+        print("  ⚠️ کوکی sessionid در IG_COOKIES پیدا نشد!")
+        return []
+
+    sess = make_ig_session(cookies, username)
+    all_items = fetch_reels_method_feed(sess, username, limit=limit)
+    if not all_items:
+        all_items = fetch_reels_method_clips(sess, username, limit=limit)
+    if not all_items:
+        all_items = fetch_reels_method_instaloader(cookies, username, limit=limit)
+
+    # حذف تکراری‌ها و مرتب‌سازی از جدیدترین به قدیمی‌ترین (عبور از پین‌شده‌ها)
+    by_code = {}
+    for item in all_items:
+        code = item["code"]
+        if code not in by_code or item["ts"] > by_code[code]["ts"]:
+            by_code[code] = item
+
+    ordered = sorted(by_code.values(), key=lambda x: x["ts"], reverse=True)
+    return ordered[:limit]
 
 
 # ==================== دانلود ویدیو ریلز و ارسال به تلگرام ====================
 
-def download_reel(url):
+def download_direct_video(video_url, workdir, shortcode):
+    if not video_url:
+        return None
+    out_path = os.path.join(workdir, f"{shortcode}.mp4")
+    try:
+        with requests.get(video_url, headers={"User-Agent": UA}, stream=True, timeout=60) as r:
+            if r.status_code != 200:
+                return None
+            total = 0
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=256 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > 49.5 * 1024 * 1024:
+                        return None
+                    f.write(chunk)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
+            return out_path
+    except Exception as e:
+        print(f"  ⚠️ خطای دانلود مستقیم ویدیو: {e}")
+    return None
+
+
+def download_reel(url, direct_video_url="", preset_caption=""):
     shortcode = extract_shortcode(url)
     workdir = tempfile.mkdtemp(prefix="reel_")
-    caption = ""
+    caption = preset_caption or ""
+
+    # ۱. دانلود سریع مستقیم از لینک ویدیوی API (اگر موجود باشد)
+    if direct_video_url:
+        direct_path = download_direct_video(direct_video_url, workdir, shortcode or "reel")
+        if direct_path:
+            return {
+                "shortcode": shortcode or hashlib.md5(url.encode()).hexdigest()[:11],
+                "caption": caption,
+                "video_path": direct_path,
+                "workdir": workdir,
+            }
+
+    # ۲. دانلود با yt-dlp (روش مطمئن و اصلی برای لینک دستی یا پشتیبان)
     has_ffmpeg = shutil.which("ffmpeg") is not None
     fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b" if has_ffmpeg else "b[ext=mp4]/b"
 
@@ -371,22 +471,22 @@ def main():
             break
 
         print(f"🎬 بررسی جدیدترین ریلزهای @{username}...")
-        reel_urls = fetch_newest_reels(username, limit=6)
-        print(f"  ↳ تعداد ریلزهای پیداشده: {len(reel_urls)}")
+        reels = fetch_newest_reels(username, limit=8)
+        print(f"  ↳ تعداد ریلزهای پیداشده: {len(reels)}")
 
         sent_from_page = 0
-        for u in reel_urls:
+        for item in reels:
             if published_total >= MAX_PER_RUN or sent_from_page >= MAX_PER_PAGE:
                 break
 
-            sc_pre = extract_shortcode(u)
-            if sc_pre and sc_pre in sent["shortcodes"]:
+            code = item["code"]
+            if code in sent["shortcodes"]:
                 continue
 
-            print(f"  ⬇️ دانلود ریلز: {u}")
-            dl = download_reel(u)
+            print(f"  ⬇️ دانلود ریلز: {item['url']}")
+            dl = download_reel(item["url"], item.get("video_url", ""), item.get("caption", ""))
             if not dl:
-                print(f"  ⚠️ دانلود ناموفق (یا حجم بالای 50MB): {u}")
+                print(f"  ⚠️ دانلود ناموفق (یا حجم بالای 50MB): {item['url']}")
                 continue
 
             sc = dl["shortcode"]
@@ -411,7 +511,7 @@ def main():
             else:
                 print(f"  ❌ خطای تلگرام برای {sc}: {res.get('description')}")
 
-        time.sleep(2)
+        time.sleep(3)
 
     save_sent(sent)
     print(f"🏁 پایان اجرا | کل ریلزهای جدید منتشرشده: {published_total}")
