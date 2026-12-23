@@ -1,1 +1,56 @@
+name: Instagram to Telegram
+
+on:
+  schedule:
+    # اجرا هر ۲ ساعت یک‌بار (کم‌مصرف و داخل سهمیه رایگان ریپازیتوری Private)
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      post_url:
+        description: "لینک مستقیم پست یا ریلز اینستاگرام (اختیاری - خالی بگذاری پیج‌ها چک می‌شوند)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q requests yt-dlp instaloader
+
+      - name: Prepare Instagram cookies
+        env:
+          IG_COOKIES: ${{ secrets.IG_COOKIES }}
+        run: |
+          if [ -n "$IG_COOKIES" ]; then
+            printf '%s\n' "$IG_COOKIES" > cookies.txt
+          fi
+
+      - name: Run downloader and publisher
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TARGET_CHANNEL: ${{ secrets.TARGET_CHANNEL }}
+          SIGNATURE: ${{ secrets.SIGNATURE }}
+          MANUAL_URL: ${{ github.event.inputs.post_url }}
+          MAX_PER_RUN: "2"
+        run: python bot.py
+
+      - name: Save sent history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add sent.json
+          git diff --staged --quiet || git commit -m "update sent.json"
+          git push
 
