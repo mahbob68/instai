@@ -43,7 +43,7 @@ jobs:
           TARGET_CHANNEL: ${{ secrets.TARGET_CHANNEL }}
           SIGNATURE: ${{ secrets.SIGNATURE }}
           MANUAL_URL: ${{ github.event.inputs.post_url }}
-          MAX_PER_RUN: "2"
+          MAX_PER_RUN: "5"
         run: python bot.py
 
       - name: Save sent history
